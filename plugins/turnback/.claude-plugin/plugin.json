@@ -1,0 +1,8 @@
+{
+  "name": "turnback",
+  "version": "0.1.0",
+  "description": "Type undo to put every file back to how it was before your last prompt, including changes made by shell commands. No tokens used.",
+  "author": { "name": "Khalil Mahsene" },
+  "license": "MIT",
+  "keywords": ["undo", "redo", "rewind", "checkpoint"]
+}

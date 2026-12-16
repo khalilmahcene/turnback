@@ -1,0 +1,12 @@
+{
+  "name": "turnback",
+  "owner": { "name": "Khalil Mahsene" },
+  "description": "Undo for Claude Code and Codex",
+  "plugins": [
+    {
+      "name": "turnback",
+      "source": "./plugins/turnback",
+      "description": "Type undo to put every file back to how it was before your last prompt."
+    }
+  ]
+}
