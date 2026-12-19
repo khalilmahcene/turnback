@@ -99,6 +99,8 @@ class Store {
   // Returns the id of a git tree that holds every project file as it is now.
   snapshot() {
     const files = new Set(splitZ(this.git(["ls-files", "-z", "-c", "-o", "--exclude-standard"])));
+    // Ignored files such as .env, one by one. A folder ignored as a whole (dist/, node_modules/) comes as "dir/" and is skipped below.
+    for (const f of splitZ(this.git(["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"]))) files.add(f);
     this.unread = [];
     const becameFolder = [];
     const keep = [...files].filter((f) => {
@@ -126,6 +128,21 @@ class Store {
     const tree = this.git(["write-tree"]).toString().trim();
     this.git(["update-ref", `refs/trees/${tree}`, tree]);
     return tree;
+  }
+
+  // A tree like `base`, but with `files` as they are in `from` (absent there means removed).
+  withFilesFrom(base, from, files) {
+    const want = new Set(files);
+    const have = new Map();
+    for (const e of splitZ(this.git(["ls-tree", "-r", "-z", "--full-tree", from]))) {
+      const tab = e.indexOf("\t");
+      if (want.has(e.slice(tab + 1))) have.set(e.slice(tab + 1), e.slice(0, tab));
+    }
+    this.git(["read-tree", base]);
+    // ls-tree gives "mode type sha"; index-info takes the same line. Mode 0 removes the path.
+    const lines = files.map((f) => (have.has(f) ? have.get(f) : `0 blob ${"0".repeat(40)}`) + "\t" + f);
+    this.git(["update-index", "-z", "--index-info"], { input: joinZ(lines) });
+    return this.git(["write-tree"]).toString().trim();
   }
 
   readable(file) {
@@ -201,6 +218,8 @@ function savePoint(store, prompt) {
   // The previous prompt changed nothing, so its point would be a duplicate.
   if (log.points.at(-1)?.tree === tree) log.points.pop();
   log.points.push({ tree, time: Date.now(), prompt: prompt.trim().replace(/\s+/g, " ").slice(0, 60) });
+  // The Stop hook may record where this turn ended, until an undo or redo moves the files.
+  log.open = tree;
   const notice = log.notice;
   delete log.notice;
   store.saveLog();
@@ -224,9 +243,44 @@ function report(store, verb, r, hint) {
   return `${r.files.length} file(s) put back:\n${short(r.files)}${failed}${unread}\n${hint}`;
 }
 
+// Stop hook: the files as the agent left them at the end of its turn.
+function endTurn(store) {
+  const last = store.log.points.at(-1);
+  if (!last || last.tree !== store.log.open) return;
+  last.after = store.snapshot();
+  store.saveLog();
+}
+
+// Puts back only the files the agent changed in its last turn that changed any. Edits you made after it stay.
+function undoAgent(store) {
+  const { log } = store;
+  const now = store.snapshot();
+  delete log.open;
+  dropUnchanged(log.points, now);
+  let i = log.points.length - 1;
+  for (; i >= 0; i--) {
+    const p = log.points[i];
+    if (!p.after) return `turnback did not see the end of the turn for ${label(p)} (it may have been stopped), so it cannot tell the agent's changes from yours. Type undo to put back everything.`;
+    if (p.after !== p.tree) break;
+  }
+  if (i < 0) return "The agent has not changed any files in this project yet.";
+  const p = log.points[i];
+  const agentFiles = store.changes(p.tree, p.after).map((c) => c.file);
+  const target = store.withFilesFrom(now, p.tree, agentFiles);
+  const yoursToo = new Set(store.changes(p.after, now).map((c) => c.file));
+  const both = agentFiles.filter((f) => yoursToo.has(f));
+  log.redo = [...log.redo, { tree: now, after: target, removed: log.points.slice(i) }].slice(-10);
+  log.points = log.points.slice(0, i);
+  store.saveLog();
+  const r = store.restore(now, target);
+  const note = both.length ? `\nYou had also edited these, and your edits went back with them:\n${short(both)}` : "";
+  return `The agent's changes from ${label(p)} are undone. Your own edits after it stay.\n` + report(store, "undo agent", r, "Changed your mind? Type: redo") + note;
+}
+
 function undo(store, n) {
   const { log } = store;
   const now = store.snapshot();
+  delete log.open;
   dropUnchanged(log.points, now);
   if (!log.points.length) return "Nothing to undo in this project.";
   if (n > log.points.length) return `Only ${log.points.length} undo point(s) available. Type: undo list`;
@@ -244,6 +298,7 @@ function redo(store) {
   const last = log.redo.at(-1);
   if (!last) return "Nothing to redo in this project.";
   const now = store.snapshot();
+  delete log.open;
   log.points.push(...last.removed);
   if (now !== last.after) log.points.push({ tree: now, time: Date.now(), prompt: "redo" });
   store.saveLog();
@@ -263,7 +318,8 @@ function list(store) {
 
 function handle(input, dataDir) {
   const prompt = input.prompt ?? "";
-  const cmd = /^\s*(undo|redo|تراجع|إعادة)(?:\s+(list|[1-9]\d?))?\s*$/i.exec(prompt);
+  const cmd = /^\s*(undo|redo|تراجع|إعادة)(?:\s+(list|agent|الوكيل|[1-9]\d?))?\s*$/i.exec(prompt);
+  const isStop = input.hook_event_name === "Stop";
   const isRedo = cmd && /^(redo|إعادة)$/i.test(cmd[1]);
   const block = (reason) => ({ decision: "block", reason: "turnback: " + reason });
   let store;
@@ -271,12 +327,16 @@ function handle(input, dataDir) {
     store = new Store(projectRoot(input.cwd), dataDir);
     store.open();
     try {
+      if (isStop) { endTurn(store); return {}; }
       if (cmd && isRedo) return block(redo(store));
       if (cmd && cmd[2]?.toLowerCase() === "list") return block(list(store));
+      if (cmd && /^(agent|الوكيل)$/i.test(cmd[2] ?? "")) return block(undoAgent(store));
       if (cmd) return block(undo(store, Number(cmd[2] ?? 1)));
       return savePoint(store, prompt);
     } finally { store.close(); }
   } catch (e) {
+    // A failed end-of-turn save only means undo agent will say it did not see that turn end.
+    if (isStop) return {};
     if (cmd) return block(`failed, ${e.message}.`);
     return { systemMessage: `turnback: no undo point for this prompt (${e.message}).` };
   }

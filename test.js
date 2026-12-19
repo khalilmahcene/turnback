@@ -17,6 +17,7 @@ function project(files, git = true) {
   const p = {
     dir,
     say: (prompt) => handle({ prompt, cwd: dir }, data),
+    stop: () => handle({ hook_event_name: "Stop", cwd: dir }, data),
     write(f, c) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), c); },
     read: (f) => fs.readFileSync(path.join(dir, f), "latin1"),
     has: (f) => fs.existsSync(path.join(dir, f)),
@@ -91,6 +92,48 @@ const tests = {
     const p = project({ "x": "file", "y/z": "in folder" });
     p.say("go"); p.rm("x"); p.write("x/inner", "i"); p.rm("y"); p.write("y", "now a file"); p.say("undo");
     assert.deepEqual([p.read("x"), p.read("y/z")], ["file", "in folder"]);
+  },
+  "ignored files like .env are restored, ignored folders are skipped"() {
+    const p = project({ ".gitignore": ".env*\n*.pem\ndist/\n", ".env": "SECRET", "cfg/.env.local": "L", "keys/a.pem": "K", "dist/big.js": "D", "a.txt": "1" });
+    p.say("go");
+    p.rm(".env"); p.write("cfg/.env.local", "BROKEN"); p.rm("keys"); p.write("dist/big.js", "D2"); p.write("a.txt", "2"); p.write(".env.new", "made by agent");
+    assert.match(p.say("undo").reason, /\.env/);
+    assert.deepEqual([p.read(".env"), p.read("cfg/.env.local"), p.read("keys/a.pem"), p.read("a.txt")], ["SECRET", "L", "K", "1"]);
+    assert.equal(p.read("dist/big.js"), "D2", "a wholly ignored folder is not saved, so it is left as it is");
+    assert.equal(p.read(".env.new"), "made by agent", "a new ignored file is never deleted");
+    p.say("redo");
+    assert.deepEqual([p.read(".env"), p.read("cfg/.env.local")], ["SECRET", "BROKEN"], "redo changes ignored files back but never deletes one");
+  },
+  "undo agent puts back only the agent's files and keeps yours"() {
+    const p = project({ "a.txt": "1", "b.txt": "1", "mine.txt": "1" });
+    p.say("go"); p.write("a.txt", "2"); p.rm("b.txt"); p.write("new.txt", "n"); assert.deepEqual(p.stop(), {});
+    p.write("mine.txt", "my edit"); p.write("own.txt", "o");
+    assert.match(p.say("undo agent").reason, /Your own edits after it stay/);
+    assert.deepEqual([p.read("a.txt"), p.read("b.txt"), p.has("new.txt"), p.read("mine.txt"), p.read("own.txt")], ["1", "1", false, "my edit", "o"]);
+    p.say("redo");
+    assert.deepEqual([p.read("a.txt"), p.has("b.txt"), p.read("new.txt"), p.read("mine.txt")], ["2", false, "n", "my edit"]);
+  },
+  "undo agent also puts back a file you edited after it, redo returns your edit"() {
+    const p = project({ "a.txt": "1" });
+    p.say("go"); p.write("a.txt", "2"); p.stop(); p.write("a.txt", "3");
+    assert.match(p.say("تراجع الوكيل").reason, /your edits went back with them:\n {2}a\.txt/);
+    assert.equal(p.read("a.txt"), "1");
+    p.say("redo"); assert.equal(p.read("a.txt"), "3");
+  },
+  "undo agent skips turns that changed nothing and steps back one turn at a time"() {
+    const p = project({ "a.txt": "0" });
+    p.say("one"); p.write("a.txt", "1"); p.stop();
+    p.say("two"); p.write("b.txt", "b"); p.stop();
+    p.say("just a question"); p.stop(); p.write("u.txt", "mine");
+    p.say("undo agent"); assert.deepEqual([p.read("a.txt"), p.has("b.txt"), p.read("u.txt")], ["1", false, "mine"]);
+    p.say("undo agent"); assert.deepEqual([p.read("a.txt"), p.read("u.txt")], ["0", "mine"]);
+    assert.match(p.say("undo agent").reason, /has not changed any files/);
+  },
+  "undo agent refuses when the end of the turn was not seen"() {
+    const p = project({ "a.txt": "0" });
+    p.say("go"); p.write("a.txt", "1");
+    assert.match(p.say("undo agent").reason, /did not see the end of the turn/);
+    assert.equal(p.read("a.txt"), "1");
   },
   "names with special characters"() {
     const names = ["[id].js", "a b.txt", "*x".replace("*", win ? "+" : "*"), "!neg", "#hash", "é.txt"];
